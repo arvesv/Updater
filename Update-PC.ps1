@@ -4,7 +4,7 @@ param(
     [ValidateSet('check', 'install')]
     [string]$Action = 'check',
 
-    [ValidateSet('All', 'Windows', 'Apps')]
+    [ValidateSet('All', 'Windows', 'Apps', 'Wsl')]
     [string]$Scope = 'All'
 )
 
@@ -237,6 +237,144 @@ function Invoke-DeveloperToolUpdates {
     }
 }
 
+function Invoke-WslCommand {
+    param(
+        [string]$Distribution,
+        [string]$Command
+    )
+
+    $output = & wsl.exe --distribution $Distribution --exec /bin/bash -lc $Command
+    if ($LASTEXITCODE -ne 0) {
+        throw "WSL command failed in '$Distribution' with exit code $(Format-HResult $LASTEXITCODE)."
+    }
+    return $output
+}
+
+function Get-WslDistributions {
+    if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+        return @()
+    }
+
+    $output = & wsl.exe --list --quiet
+    if ($LASTEXITCODE -ne 0) {
+        throw "WSL distribution discovery failed with exit code $(Format-HResult $LASTEXITCODE)."
+    }
+
+    return @($output | ForEach-Object {
+        ([string]$_).Trim().TrimEnd([char]0)
+    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function Test-DebianWslDistribution {
+    param([string]$Distribution)
+
+    $script = @'
+if [ -r /etc/os-release ]; then
+  . /etc/os-release
+  case " $ID_LIKE " in
+    *" debian "*|*" ubuntu "*|debian|ubuntu) exit 0 ;;
+  esac
+  case "$ID" in
+    debian|ubuntu|linuxmint|pop|raspbian|kali) exit 0 ;;
+  esac
+fi
+exit 1
+'@
+
+    try {
+        Invoke-WslCommand -Distribution $Distribution -Command $script | Out-Null
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+function Invoke-DebianWslUpdates {
+    param(
+        [string]$Distribution,
+        [System.Collections.Generic.List[string]]$Failures
+    )
+
+    $ownsFailures = $null -eq $Failures
+    if ($ownsFailures) {
+        $Failures = [System.Collections.Generic.List[string]]::new()
+    }
+
+    Write-Host "Updating Debian-based WSL distribution '$Distribution'..."
+
+    Invoke-UpdateStep -Name "WSL apt update ($Distribution)" -Failures $Failures -Step {
+        Invoke-WslCommand -Distribution $Distribution -Command 'sudo -n apt update'
+    }
+    Invoke-UpdateStep -Name "WSL apt upgrade ($Distribution)" -Failures $Failures -Step {
+        Invoke-WslCommand -Distribution $Distribution -Command 'sudo -n env DEBIAN_FRONTEND=noninteractive apt upgrade -y'
+    }
+    Invoke-UpdateStep -Name "WSL global npm update ($Distribution)" -Failures $Failures -Step {
+        Invoke-WslCommand -Distribution $Distribution -Command 'if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then npm update -g; fi'
+    }
+    Invoke-UpdateStep -Name "WSL .NET workload update ($Distribution)" -Failures $Failures -Step {
+        Invoke-WslCommand -Distribution $Distribution -Command 'if command -v dotnet >/dev/null 2>&1 && dotnet --list-sdks 2>/dev/null | grep -q .; then dotnet workload update; fi'
+    }
+    Invoke-UpdateStep -Name "WSL Aspire CLI update ($Distribution)" -Failures $Failures -Step {
+        Invoke-WslCommand -Distribution $Distribution -Command 'if command -v aspire >/dev/null 2>&1; then aspire update --self --yes --non-interactive; elif command -v dotnet >/dev/null 2>&1 && dotnet tool list --global 2>/dev/null | grep -qi "Aspire.Cli"; then dotnet tool update --global Aspire.Cli; fi'
+    }
+    Invoke-UpdateStep -Name "WSL GitHub CLI extension update ($Distribution)" -Failures $Failures -Step {
+        Invoke-WslCommand -Distribution $Distribution -Command 'if command -v gh >/dev/null 2>&1; then gh extension upgrade --all; fi'
+    }
+
+    if ($ownsFailures -and $Failures.Count -gt 0) {
+        throw "WSL updates failed: $($Failures -join '; ')"
+    }
+}
+
+function Invoke-WslUpdates {
+    param(
+        [bool]$Install,
+        [System.Collections.Generic.List[string]]$Failures
+    )
+
+    $ownsFailures = $null -eq $Failures
+    if ($ownsFailures) {
+        $Failures = [System.Collections.Generic.List[string]]::new()
+    }
+
+    try {
+        $distributions = @(Get-WslDistributions)
+    }
+    catch {
+        Add-UpdateFailure -Failures $Failures -Name 'WSL discovery' -ErrorRecord $_
+        if ($ownsFailures -and $Failures.Count -gt 0) {
+            throw "WSL updates failed: $($Failures -join '; ')"
+        }
+        return
+    }
+
+    if ($distributions.Count -eq 0) {
+        Write-Host 'No WSL distributions found.'
+        return
+    }
+
+    $foundDebian = $false
+    foreach ($distribution in $distributions) {
+        if (Test-DebianWslDistribution -Distribution $distribution) {
+            $foundDebian = $true
+            if ($Install) {
+                Invoke-DebianWslUpdates -Distribution $distribution -Failures $Failures
+            }
+            else {
+                Write-Host "Debian-based WSL distribution '$distribution' would be updated."
+            }
+        }
+    }
+    if (-not $foundDebian) {
+        Write-Host 'No Debian-based WSL distributions found.'
+    }
+
+    if ($ownsFailures -and $Failures.Count -gt 0) {
+        throw "WSL updates failed: $($Failures -join '; ')"
+    }
+}
+
 function Invoke-StoreUpdateScan {
     Write-Host 'Requesting a Microsoft Store app-management update scan...'
     try {
@@ -263,22 +401,22 @@ function Main {
     if ($env:OS -ne 'Windows_NT') {
         throw 'This script requires Windows.'
     }
-    if ($Scope -ne 'Windows' -and -not (Get-Command winget -ErrorAction SilentlyContinue)) {
+    if ($Scope -in @('All', 'Apps') -and -not (Get-Command winget -ErrorAction SilentlyContinue)) {
         throw 'winget was not found. Install App Installer or use -Scope Windows.'
     }
-    if ($Action -eq 'install' -and $Scope -ne 'Apps' -and -not (Test-Administrator)) {
+    if ($Action -eq 'install' -and $Scope -notin @('Apps', 'Wsl') -and -not (Test-Administrator)) {
         throw 'Installing Windows updates requires an administrator PowerShell terminal.'
     }
 
     $failures = [System.Collections.Generic.List[string]]::new()
     try {
-        if ($Scope -ne 'Apps') {
+        if ($Scope -notin @('Apps', 'Wsl')) {
             Invoke-UpdateStep -Name 'Windows Update' -Failures $failures -Step {
                 Invoke-WindowsUpdates -Install ($Action -eq 'install')
             }
         }
 
-        if ($Scope -ne 'Windows') {
+        if ($Scope -in @('All', 'Apps')) {
             Invoke-UpdateStep -Name 'Application updates' -Failures $failures -Step {
                 Invoke-AppUpdates -Install ($Action -eq 'install')
             }
@@ -296,6 +434,12 @@ function Main {
             else {
                 Write-Host 'Microsoft Store app updates are not included in this preview.'
                 Write-Host 'Developer-tool updates are not included in this preview.'
+            }
+        }
+
+        if ($Scope -in @('All', 'Apps', 'Wsl')) {
+            Invoke-UpdateStep -Name 'WSL updates' -Failures $failures -Step {
+                Invoke-WslUpdates -Install ($Action -eq 'install') -Failures $failures
             }
         }
     }

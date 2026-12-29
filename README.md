@@ -29,6 +29,7 @@ From the repository directory, run:
 # Limit either action to Windows or applications.
 .\Update-PC.ps1 check -Scope Windows
 .\Update-PC.ps1 install -Scope Apps
+.\Update-PC.ps1 install -Scope Wsl
 ```
 
 If script execution is blocked, follow your organization's PowerShell execution
@@ -63,6 +64,16 @@ Aspire installed as a .NET global tool in its default location is updated with
 instead of updating themselves. Global npm installations are also covered by
 the npm update step. Custom-path or local .NET tool installations may need
 their own package-manager update.
+
+On install runs, the CLI also checks WSL distributions for Debian-family
+operating systems. For each Debian-based distribution, it runs `apt update`
+and `apt upgrade -y`, updates global npm packages when Node.js/npm are
+installed, updates .NET workloads, updates the Aspire CLI or its .NET global
+tool, and upgrades GitHub CLI extensions with `gh extension upgrade --all`.
+These commands run without interactive prompts. The `Wsl` scope limits the run
+to WSL distributions, while `All` and `Apps` include WSL updates. The `check`
+action detects Debian-based distributions but does not preview package or tool
+versions.
 
 When installing application updates, the CLI also requests an app-management
 update scan intended to trigger Microsoft Store app updates. This is a

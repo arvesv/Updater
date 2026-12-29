@@ -230,6 +230,53 @@ Describe 'Developer-tool command failures' {
     }
 }
 
+Describe 'WSL updates' {
+    BeforeEach {
+        Mock Get-WslDistributions { @('Debian', 'Ubuntu') }
+        Mock Test-DebianWslDistribution { $Distribution -eq 'Debian' }
+        Mock Invoke-WslCommand {}
+    }
+
+    It 'updates Debian distributions only' {
+        Invoke-WslUpdates -Install $true
+        Should -Invoke Invoke-WslCommand -Times 6 -ParameterFilter { $Distribution -eq 'Debian' }
+        Should -Invoke Invoke-WslCommand -Times 0 -ParameterFilter { $Distribution -eq 'Ubuntu' }
+    }
+
+    It 'checks distributions without running updates' {
+        Invoke-WslUpdates -Install $false
+        Should -Invoke Invoke-WslCommand -Times 0
+    }
+
+    It 'reports discovery failures' {
+        Mock Get-WslDistributions { throw 'WSL is unavailable.' }
+        { Invoke-WslUpdates -Install $true } | Should -Throw '*WSL discovery*WSL is unavailable*'
+        Should -Invoke Invoke-WslCommand -Times 0
+    }
+
+    It 'runs apt, npm, dotnet, Aspire and gh updates in Debian WSL' {
+        Invoke-DebianWslUpdates -Distribution 'Debian'
+        Should -Invoke Invoke-WslCommand -Times 1 -ParameterFilter {
+            $Command -eq 'sudo -n apt update'
+        }
+        Should -Invoke Invoke-WslCommand -Times 1 -ParameterFilter {
+            $Command -like '*apt upgrade -y*'
+        }
+        Should -Invoke Invoke-WslCommand -Times 1 -ParameterFilter {
+            $Command -like '*npm update -g*'
+        }
+        Should -Invoke Invoke-WslCommand -Times 1 -ParameterFilter {
+            $Command -like '*dotnet workload update*'
+        }
+        Should -Invoke Invoke-WslCommand -Times 1 -ParameterFilter {
+            $Command -like '*Aspire.Cli*'
+        }
+        Should -Invoke Invoke-WslCommand -Times 1 -ParameterFilter {
+            $Command -like '*gh extension upgrade --all*'
+        }
+    }
+}
+
 Describe 'Microsoft Store update scan' {
     BeforeEach {
         Mock Get-CimInstance {
@@ -274,6 +321,7 @@ Describe 'CLI preflight' {
         Mock Invoke-AppUpdates {}
         Mock Invoke-DeveloperToolUpdates {}
         Mock Invoke-StoreUpdateScan {}
+        Mock Invoke-WslUpdates {}
         Mock New-Object { [pscustomobject]@{ RebootRequired = $true } } -ParameterFilter {
             $ComObject -eq 'Microsoft.Update.SystemInfo'
         }
@@ -291,7 +339,18 @@ Describe 'CLI preflight' {
         Should -Invoke Invoke-AppUpdates -Times 1 -ParameterFilter { $Install }
         Should -Invoke Invoke-DeveloperToolUpdates -Times 1
         Should -Invoke Invoke-StoreUpdateScan -Times 0
+        Should -Invoke Invoke-WslUpdates -Times 1 -ParameterFilter { $Install }
         Should -Invoke Test-Administrator -Times 1
+    }
+
+    It 'supports a WSL-only install without elevation or winget' {
+        Mock Get-Command {} -ParameterFilter { $Name -eq 'winget' }
+        & { $Action = 'install'; $Scope = 'Wsl'; Main }
+        Should -Invoke Invoke-WindowsUpdates -Times 0
+        Should -Invoke Invoke-AppUpdates -Times 0
+        Should -Invoke Invoke-DeveloperToolUpdates -Times 0
+        Should -Invoke Invoke-WslUpdates -Times 1 -ParameterFilter { $Install }
+        Should -Invoke Test-Administrator -Times 0
     }
 
     It 'does not request a Store scan when checking' {
