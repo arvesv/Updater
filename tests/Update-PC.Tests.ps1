@@ -17,12 +17,26 @@ Describe 'Windows updates' {
             Result = [pscustomobject]@{ ResultCode = 2; HResult = 0 }
             Called = $false
         }
+        $script:downloader.Result | Add-Member ScriptMethod GetUpdateResult {
+            param($index)
+            $this.UpdateResults[$index]
+        }
+        $script:downloader.Result | Add-Member NoteProperty UpdateResults @(
+            [pscustomobject]@{ ResultCode = 2; HResult = 0 }
+        )
         $script:downloader | Add-Member ScriptMethod Download { $this.Called = $true; $this.Result }
         $script:installer = [pscustomobject]@{
             Updates = $null
             Result = [pscustomobject]@{ ResultCode = 2; HResult = 0; RebootRequired = $false }
             Called = $false
         }
+        $script:installer.Result | Add-Member ScriptMethod GetUpdateResult {
+            param($index)
+            $this.UpdateResults[$index]
+        }
+        $script:installer.Result | Add-Member NoteProperty UpdateResults @(
+            [pscustomobject]@{ ResultCode = 2; HResult = 0 }
+        )
         $script:installer | Add-Member ScriptMethod Install { $this.Called = $true; $this.Result }
         $script:session = [pscustomobject]@{
             Searcher = $script:searcher
@@ -58,17 +72,26 @@ Describe 'Windows updates' {
 
     It 'stops before installation when a download partially fails' {
         $script:downloader.Result.ResultCode = 3
-        { Invoke-WindowsUpdates -Install $true } | Should -Throw '*download did not succeed*'
+        $script:downloader.Result.UpdateResults[0] = [pscustomobject]@{ ResultCode = 4; HResult = -2145124329 }
+        { Invoke-WindowsUpdates -Install $true } | Should -Throw '*download did not succeed*Test update*0x80240017 (-2145124329)*'
         $script:installer.Called | Should -BeFalse
     }
 
     It 'reports an installation failure' {
         $script:installer.Result.ResultCode = 4
-        { Invoke-WindowsUpdates -Install $true } | Should -Throw '*installation did not succeed*'
+        $script:installer.Result.UpdateResults[0] = [pscustomobject]@{ ResultCode = 4; HResult = -2147467259 }
+        { Invoke-WindowsUpdates -Install $true } |
+            Should -Throw '*installation did not succeed*Test update*0x80004005 (-2147467259)*'
     }
 
     It 'does not download when no updates are available' {
         $script:searchResult.Updates = @()
+        Invoke-WindowsUpdates -Install $true
+        $script:downloader.Called | Should -BeFalse
+    }
+
+    It 'skips updates that require user input during install' {
+        $script:update | Add-Member NoteProperty InstallationBehavior ([pscustomobject]@{ CanRequestUserInput = $true })
         Invoke-WindowsUpdates -Install $true
         $script:downloader.Called | Should -BeFalse
     }
@@ -103,7 +126,7 @@ Describe 'Application updates' {
 
     It 'reports winget failures' {
         Mock winget { $global:LASTEXITCODE = 1 }
-        { Invoke-AppUpdates -Install $true } | Should -Throw '*winget failed with exit code 1*'
+        { Invoke-AppUpdates -Install $true } | Should -Throw '*winget failed with exit code 0x00000001 (1)*'
     }
 }
 
@@ -165,16 +188,17 @@ Describe 'Developer-tool updates' {
         } -ParameterFilter { $Name -eq 'aspire' }
         Mock Invoke-ToolCommand {}
         { Invoke-DeveloperToolUpdates } | Should -Throw '*requires an installed .NET SDK*'
-        Should -Invoke Invoke-ToolCommand -Times 0 -ParameterFilter { $Name -eq 'npm.cmd' }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'npm.cmd' }
     }
 
-    It 'stops and reports a tool failure' {
+    It 'reports a tool failure and continues with other independent tool updates' {
         Mock Invoke-ToolCommand {
             if ($Arguments[0] -eq '--list-sdks') { '10.0.100 [C:\dotnet\sdk]' }
             else { throw 'dotnet failed with exit code 1.' }
         }
         { Invoke-DeveloperToolUpdates } | Should -Throw '*dotnet failed with exit code 1*'
-        Should -Invoke Invoke-ToolCommand -Times 0 -ParameterFilter { $Name -eq 'aspire' }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'aspire' }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'npm.cmd' }
     }
 
 }
@@ -183,7 +207,7 @@ Describe 'Developer-tool command failures' {
     It 'reports nonzero exit codes from native commands' {
         Mock winget { $global:LASTEXITCODE = 5 }
         { Invoke-ToolCommand -Name 'winget' -Arguments @('upgrade') } |
-            Should -Throw '*winget failed with exit code 5*'
+            Should -Throw '*winget failed with exit code 0x00000005 (5)*'
     }
 }
 
@@ -242,13 +266,13 @@ Describe 'CLI preflight' {
         Should -Invoke Invoke-AppUpdates -Times 0
     }
 
-    It 'does not block application installs at the Windows update preflight' {
+    It 'allows non-elevated application installs and skips the Store scan' {
         & { $Action = 'install'; $Scope = 'Apps'; Main }
         Should -Invoke Invoke-WindowsUpdates -Times 0
         Should -Invoke Invoke-AppUpdates -Times 1 -ParameterFilter { $Install }
         Should -Invoke Invoke-DeveloperToolUpdates -Times 1
-        Should -Invoke Invoke-StoreUpdateScan -Times 1
-        Should -Invoke Test-Administrator -Times 0
+        Should -Invoke Invoke-StoreUpdateScan -Times 0
+        Should -Invoke Test-Administrator -Times 1
     }
 
     It 'does not request a Store scan when checking' {
@@ -263,5 +287,21 @@ Describe 'CLI preflight' {
         & { $Action = 'install'; $Scope = 'Windows'; Main }
         Should -Invoke Invoke-DeveloperToolUpdates -Times 0
         Should -Invoke Invoke-StoreUpdateScan -Times 0
+    }
+
+    It 'continues independent steps and checks reboot status after a failure' {
+        Mock Invoke-WindowsUpdates { throw 'Windows Update failed.' }
+        { & { $Action = 'check'; $Scope = 'All'; Main } } | Should -Throw '*Windows Update: Windows Update failed.*'
+        Should -Invoke Invoke-AppUpdates -Times 1
+        Should -Invoke New-Object -Times 1 -ParameterFilter { $ComObject -eq 'Microsoft.Update.SystemInfo' }
+    }
+
+    It 'continues developer and Store updates after an application update failure' {
+        Mock Test-Administrator { $true }
+        Mock Invoke-AppUpdates { throw 'winget failed.' }
+        { & { $Action = 'install'; $Scope = 'Apps'; Main } } | Should -Throw '*Application updates: winget failed.*'
+        Should -Invoke Invoke-DeveloperToolUpdates -Times 1
+        Should -Invoke Invoke-StoreUpdateScan -Times 1
+        Should -Invoke New-Object -Times 1 -ParameterFilter { $ComObject -eq 'Microsoft.Update.SystemInfo' }
     }
 }
