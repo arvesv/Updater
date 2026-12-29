@@ -11,7 +11,8 @@ upgrading installed applications with Windows Package Manager (`winget`).
 - An administrator terminal to install Windows updates. Checking for updates
   does not require administrator privileges. The Store app-management scan
   requested when installing application updates requires an administrator
-  terminal; individual application installers may also request elevation.
+  terminal; a non-elevated `install -Scope Apps` skips that scan. Individual
+  application installers may also request elevation.
 - An internet connection and working Windows Update and winget sources.
 
 ## Usage
@@ -37,8 +38,9 @@ from a trusted copy of this repository.
 Windows updates are searched using the machine's configured Windows Update
 service and policies. The CLI installs available, non-hidden software updates;
 drivers and hidden updates are excluded. It accepts update license agreements
-when installing. Some updates may only become available after another update
-or restart, so check again afterwards.
+when installing, and skips updates marked as requiring user input. Some updates
+may only become available after another update or restart, so check again
+afterwards.
 
 Application checks and upgrades use the current user's configured winget
 sources. The CLI accepts winget source agreements even when checking, and
@@ -66,16 +68,18 @@ update scan intended to trigger Microsoft Store app updates. This is a
 best-effort request, not confirmation that updates were found or installed.
 The Windows management interface is documented for Pro, Enterprise, Education,
 and IoT Enterprise editions and may be unavailable due to Windows configuration
-or permissions. If the scan request fails, the command returns an error after
-any preceding updates; use Microsoft Store to check for updates instead.
+or permissions. If the scan request fails, the command reports an error after
+attempting the other update steps; use Microsoft Store to check for updates
+instead.
 The `check` action does not scan or preview Store app updates. See
 [Microsoft's app-management documentation](https://learn.microsoft.com/windows/client-management/mdm/enterprisemodernappmanagement-csp).
 
 The CLI never requests a restart. It reports whether Windows Update reports a
 restart is required; restart manually when convenient and run the check again.
 Individual third-party installers are outside the CLI's control and may have
-their own restart behavior. A failure stops the command and returns a nonzero
-exit code; updates already installed are not rolled back.
+their own restart behavior. A failed step does not prevent independent update
+steps or the pending-reboot check from running; failures are summarized and
+return a nonzero exit code. Updates already installed are not rolled back.
 
 ## Tests
 

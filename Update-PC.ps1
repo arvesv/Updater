@@ -14,6 +14,68 @@ function Test-Administrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Format-HResult {
+    param([int]$Value)
+
+    $unsignedValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes($Value), 0)
+    return ('0x{0:X8} ({1})' -f $unsignedValue, $Value)
+}
+
+function Add-UpdateFailure {
+    param(
+        [System.Collections.Generic.List[string]]$Failures,
+        [string]$Name,
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    $failure = "$Name`: $($ErrorRecord.Exception.Message)"
+    [void]$Failures.Add($failure)
+    Write-Warning $failure
+}
+
+function Invoke-UpdateStep {
+    param(
+        [string]$Name,
+        [scriptblock]$Step,
+        [System.Collections.Generic.List[string]]$Failures
+    )
+
+    try {
+        & $Step
+    }
+    catch {
+        Add-UpdateFailure -Failures $Failures -Name $Name -ErrorRecord $_
+    }
+}
+
+function Get-UpdateResultFailureDetails {
+    param(
+        $Result,
+        $Updates,
+        [string]$Operation
+    )
+
+    $details = [System.Collections.Generic.List[string]]::new()
+    $i = -1
+    foreach ($update in $Updates) {
+        $i++
+        try {
+            $updateResult = $Result.GetUpdateResult($i)
+            if ($updateResult.ResultCode -ne 2) {
+                [void]$details.Add("$($update.Title) (result code $($updateResult.ResultCode), HRESULT $(Format-HResult $updateResult.HResult))")
+            }
+        }
+        catch {
+            [void]$details.Add("Update $($i + 1) result unavailable: $($_.Exception.Message)")
+        }
+    }
+
+    if ($details.Count -gt 0) {
+        return " $Operation update results: $($details -join '; ')."
+    }
+    return ''
+}
+
 function Invoke-WindowsUpdates {
     param([bool]$Install)
 
@@ -27,11 +89,15 @@ function Invoke-WindowsUpdates {
 
     $updates = New-Object -ComObject Microsoft.Update.UpdateColl
     foreach ($update in $search.Updates) {
+        if ($Install -and $update.InstallationBehavior.CanRequestUserInput) {
+            Write-Warning "Skipping update that requires user input: $($update.Title)"
+            continue
+        }
         Write-Host "  $($update.Title)"
         [void]$updates.Add($update)
     }
     if ($updates.Count -eq 0) {
-        Write-Host 'No Windows software updates found.'
+        Write-Host 'No eligible Windows software updates found.'
         return
     }
     if (-not $Install) {
@@ -49,7 +115,8 @@ function Invoke-WindowsUpdates {
     $downloader.Updates = $updates
     $download = $downloader.Download()
     if ($download.ResultCode -ne 2) {
-        throw "Windows Update download did not succeed (result code $($download.ResultCode), HRESULT $($download.HResult))."
+        $details = Get-UpdateResultFailureDetails -Result $download -Updates $updates -Operation 'Download'
+        throw "Windows Update download did not succeed (result code $($download.ResultCode), HRESULT $(Format-HResult $download.HResult)).$details"
     }
 
     Write-Host 'Installing Windows updates...'
@@ -57,7 +124,8 @@ function Invoke-WindowsUpdates {
     $installer.Updates = $updates
     $result = $installer.Install()
     if ($result.ResultCode -ne 2) {
-        throw "Windows Update installation did not succeed (result code $($result.ResultCode), HRESULT $($result.HResult)). Some updates may already be installed."
+        $details = Get-UpdateResultFailureDetails -Result $result -Updates $updates -Operation 'Installation'
+        throw "Windows Update installation did not succeed (result code $($result.ResultCode), HRESULT $(Format-HResult $result.HResult)). Some updates may already be installed.$details"
     }
     Write-Host 'Windows updates installed.'
     if ($result.RebootRequired) {
@@ -78,7 +146,7 @@ function Invoke-AppUpdates {
     }
     & winget @arguments
     if ($LASTEXITCODE -ne 0) {
-        throw "winget failed with exit code $LASTEXITCODE."
+        throw "winget failed with exit code $(Format-HResult $LASTEXITCODE)."
     }
 }
 
@@ -90,19 +158,30 @@ function Invoke-ToolCommand {
 
     & $Name @Arguments
     if ($LASTEXITCODE -ne 0) {
-        throw "$Name failed with exit code $LASTEXITCODE."
+        throw "$Name failed with exit code $(Format-HResult $LASTEXITCODE)."
     }
 }
 
 function Invoke-DeveloperToolUpdates {
+    param([System.Collections.Generic.List[string]]$Failures)
+
+    $ownsFailures = $null -eq $Failures
+    if ($ownsFailures) {
+        $Failures = [System.Collections.Generic.List[string]]::new()
+    }
+
     $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
     $hasSdk = $false
     if ($dotnet) {
-        $sdks = @(Invoke-ToolCommand -Name 'dotnet' -Arguments @('--list-sdks'))
+        $sdks = @(Invoke-UpdateStep -Name '.NET SDK detection' -Failures $Failures -Step {
+            Invoke-ToolCommand -Name 'dotnet' -Arguments @('--list-sdks')
+        })
         $hasSdk = @($sdks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
         if ($hasSdk) {
             Write-Host 'Updating installed .NET workloads...'
-            Invoke-ToolCommand -Name 'dotnet' -Arguments @('workload', 'update')
+            Invoke-UpdateStep -Name '.NET workload update' -Failures $Failures -Step {
+                Invoke-ToolCommand -Name 'dotnet' -Arguments @('workload', 'update')
+            }
         }
         else {
             Write-Host 'No .NET SDK found; skipping workload updates.'
@@ -116,14 +195,16 @@ function Invoke-DeveloperToolUpdates {
     if ($aspire) {
         Write-Host 'Updating the Aspire CLI...'
         $globalAspire = Join-Path $env:USERPROFILE '.dotnet\tools\aspire.exe'
-        if ($aspire.Source -eq $globalAspire) {
-            if (-not $hasSdk) {
-                throw 'Updating the Aspire .NET global tool requires an installed .NET SDK.'
+        Invoke-UpdateStep -Name 'Aspire CLI update' -Failures $Failures -Step {
+            if ($aspire.Source -eq $globalAspire) {
+                if (-not $hasSdk) {
+                    throw 'Updating the Aspire .NET global tool requires an installed .NET SDK.'
+                }
+                Invoke-ToolCommand -Name 'dotnet' -Arguments @('tool', 'update', '--global', 'Aspire.Cli')
             }
-            Invoke-ToolCommand -Name 'dotnet' -Arguments @('tool', 'update', '--global', 'Aspire.Cli')
-        }
-        else {
-            Invoke-ToolCommand -Name 'aspire' -Arguments @('update', '--self', '--yes', '--non-interactive')
+            else {
+                Invoke-ToolCommand -Name 'aspire' -Arguments @('update', '--self', '--yes', '--non-interactive')
+            }
         }
     }
     else {
@@ -132,10 +213,16 @@ function Invoke-DeveloperToolUpdates {
 
     if (Get-Command npm.cmd -ErrorAction SilentlyContinue) {
         Write-Host 'Updating global npm packages...'
-        Invoke-ToolCommand -Name 'npm.cmd' -Arguments @('update', '--global')
+        Invoke-UpdateStep -Name 'Global npm update' -Failures $Failures -Step {
+            Invoke-ToolCommand -Name 'npm.cmd' -Arguments @('update', '--global')
+        }
     }
     else {
         Write-Host 'npm not found; skipping global npm package updates.'
+    }
+
+    if ($ownsFailures -and $Failures.Count -gt 0) {
+        throw "Developer-tool updates failed: $($Failures -join '; ')"
     }
 }
 
@@ -172,27 +259,49 @@ function Main {
         throw 'Installing Windows updates requires an administrator PowerShell terminal.'
     }
 
-    if ($Scope -ne 'Apps') {
-        Invoke-WindowsUpdates -Install ($Action -eq 'install')
-    }
-    if ($Scope -ne 'Windows') {
-        Invoke-AppUpdates -Install ($Action -eq 'install')
-        if ($Action -eq 'install') {
-            Invoke-DeveloperToolUpdates
-            Invoke-StoreUpdateScan
+    $failures = [System.Collections.Generic.List[string]]::new()
+    try {
+        if ($Scope -ne 'Apps') {
+            Invoke-UpdateStep -Name 'Windows Update' -Failures $failures -Step {
+                Invoke-WindowsUpdates -Install ($Action -eq 'install')
+            }
         }
-        else {
-            Write-Host 'Microsoft Store app updates are not included in this preview.'
-            Write-Host 'Developer-tool updates are not included in this preview.'
+
+        if ($Scope -ne 'Windows') {
+            Invoke-UpdateStep -Name 'Application updates' -Failures $failures -Step {
+                Invoke-AppUpdates -Install ($Action -eq 'install')
+            }
+            if ($Action -eq 'install') {
+                Invoke-DeveloperToolUpdates -Failures $failures
+                if ($Scope -eq 'Apps' -and -not (Test-Administrator)) {
+                    Write-Warning 'Skipping the administrator-only Microsoft Store scan; run the install from an administrator terminal or check for Store updates manually.'
+                }
+                else {
+                    Invoke-UpdateStep -Name 'Microsoft Store scan' -Failures $failures -Step {
+                        Invoke-StoreUpdateScan
+                    }
+                }
+            }
+            else {
+                Write-Host 'Microsoft Store app updates are not included in this preview.'
+                Write-Host 'Developer-tool updates are not included in this preview.'
+            }
+        }
+    }
+    finally {
+        Invoke-UpdateStep -Name 'Pending-reboot check' -Failures $failures -Step {
+            $systemInfo = New-Object -ComObject Microsoft.Update.SystemInfo
+            if ($systemInfo.RebootRequired) {
+                Write-Host 'Windows Update reports that a restart is required. Restart manually when convenient.'
+            }
+            else {
+                Write-Host 'Windows Update does not report a pending restart.'
+            }
         }
     }
 
-    $systemInfo = New-Object -ComObject Microsoft.Update.SystemInfo
-    if ($systemInfo.RebootRequired) {
-        Write-Host 'Windows Update reports that a restart is required. Restart manually when convenient.'
-    }
-    else {
-        Write-Host 'Windows Update does not report a pending restart.'
+    if ($failures.Count -gt 0) {
+        throw "Update run completed with failures: $($failures -join '; ')"
     }
 }
 
