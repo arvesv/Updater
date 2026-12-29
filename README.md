@@ -73,7 +73,9 @@ tool, and upgrades GitHub CLI extensions with `gh extension upgrade --all`.
 These commands run without interactive prompts. The `Wsl` scope limits the run
 to WSL distributions, while `All` and `Apps` include WSL updates. The `check`
 action detects Debian-based distributions but does not preview package or tool
-versions.
+versions. Ubuntu distributions are included. If a distribution cannot be
+started or identified, the CLI reports the detection failure and continues
+checking the others.
 
 When installing application updates, the CLI also requests an app-management
 update scan intended to trigger Microsoft Store app updates. This is a

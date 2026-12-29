@@ -230,6 +230,61 @@ Describe 'Developer-tool command failures' {
     }
 }
 
+Describe 'WSL distribution discovery' {
+    BeforeEach {
+        Mock Get-Command { [pscustomobject]@{ Name = 'wsl.exe' } } -ParameterFilter { $Name -eq 'wsl.exe' }
+        Mock wsl.exe {
+            $global:LASTEXITCODE = 0
+            if ([Console]::OutputEncoding.CodePage -eq [System.Text.Encoding]::Unicode.CodePage) {
+                return @('Ubuntu-24.04', 'Ubuntu-26.04', "Ubuntu-$([char]0xE4)")
+            }
+            throw 'WSL output was not decoded as UTF-16.'
+        }
+    }
+
+    It 'decodes distribution names as UTF-16 and restores the console encoding' {
+        $encoding = [Console]::OutputEncoding
+        $distributions = @(Get-WslDistributions)
+        $distributions | Should -Be @('Ubuntu-24.04', 'Ubuntu-26.04', "Ubuntu-$([char]0xE4)")
+        [Console]::OutputEncoding.CodePage | Should -Be $encoding.CodePage
+    }
+
+    It 'restores the console encoding when discovery fails' {
+        Mock wsl.exe { $global:LASTEXITCODE = 1 }
+        $encoding = [Console]::OutputEncoding
+        { Get-WslDistributions } | Should -Throw '*WSL distribution discovery failed*'
+        [Console]::OutputEncoding.CodePage | Should -Be $encoding.CodePage
+    }
+}
+
+Describe 'WSL OS detection' {
+    It 'recognizes Debian-family and other distributions' -TestCases @(
+        @{ Result = 'debian'; Expected = $true }
+        @{ Result = 'other'; Expected = $false }
+    ) {
+        param($Result, $Expected)
+        Mock Invoke-WslCommand { $Result }
+        Test-DebianWslDistribution -Distribution 'Ubuntu-24.04' | Should -Be $Expected
+    }
+
+    It 'reports failed or invalid detection instead of treating it as another OS' {
+        Mock Invoke-WslCommand { throw 'WSL failed to start' }
+        { Test-DebianWslDistribution -Distribution 'Ubuntu-24.04' } | Should -Throw '*WSL failed to start*'
+        Mock Invoke-WslCommand { 'unexpected' }
+        { Test-DebianWslDistribution -Distribution 'Ubuntu-24.04' } | Should -Throw '*Unexpected OS detection output*'
+    }
+}
+
+Describe 'WSL command execution' {
+    It 'converts Windows line endings before passing a script to bash' {
+        Mock wsl.exe { $global:LASTEXITCODE = 0 }
+        Invoke-WslCommand -Distribution 'Ubuntu' -Command "first`r`nsecond"
+        Should -Invoke wsl.exe -Times 1 -ParameterFilter {
+            $args[-1] -ceq "first`nsecond"
+        }
+    }
+}
+
 Describe 'WSL updates' {
     BeforeEach {
         Mock Get-WslDistributions { @('Debian', 'Ubuntu') }
@@ -252,6 +307,15 @@ Describe 'WSL updates' {
         Mock Get-WslDistributions { throw 'WSL is unavailable.' }
         { Invoke-WslUpdates -Install $true } | Should -Throw '*WSL discovery*WSL is unavailable*'
         Should -Invoke Invoke-WslCommand -Times 0
+    }
+
+    It 'reports detection failures while continuing with other distributions' {
+        Mock Test-DebianWslDistribution {
+            if ($Distribution -eq 'Ubuntu') { throw 'WSL failed to start' }
+            return $true
+        }
+        { Invoke-WslUpdates -Install $true } | Should -Throw '*WSL OS detection (Ubuntu)*WSL failed to start*'
+        Should -Invoke Invoke-WslCommand -Times 6 -ParameterFilter { $Distribution -eq 'Debian' }
     }
 
     It 'runs apt, npm, dotnet, Aspire and gh updates in Debian WSL' {

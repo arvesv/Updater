@@ -243,7 +243,7 @@ function Invoke-WslCommand {
         [string]$Command
     )
 
-    $output = & wsl.exe --distribution $Distribution --exec /bin/bash -lc $Command
+    $output = & wsl.exe --distribution $Distribution --exec /bin/bash -lc $Command.Replace("`r`n", "`n")
     if ($LASTEXITCODE -ne 0) {
         throw "WSL command failed in '$Distribution' with exit code $(Format-HResult $LASTEXITCODE)."
     }
@@ -255,13 +255,20 @@ function Get-WslDistributions {
         return @()
     }
 
-    $output = & wsl.exe --list --quiet
-    if ($LASTEXITCODE -ne 0) {
-        throw "WSL distribution discovery failed with exit code $(Format-HResult $LASTEXITCODE)."
+    $previousEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [System.Text.Encoding]::Unicode
+        $output = & wsl.exe --list --quiet
+        if ($LASTEXITCODE -ne 0) {
+            throw "WSL distribution discovery failed with exit code $(Format-HResult $LASTEXITCODE)."
+        }
+    }
+    finally {
+        [Console]::OutputEncoding = $previousEncoding
     }
 
     return @($output | ForEach-Object {
-        ([string]$_).Trim().TrimEnd([char]0)
+        ([string]$_).Trim()
     } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 }
 
@@ -272,22 +279,20 @@ function Test-DebianWslDistribution {
 if [ -r /etc/os-release ]; then
   . /etc/os-release
   case " $ID_LIKE " in
-    *" debian "*|*" ubuntu "*|debian|ubuntu) exit 0 ;;
+    *" debian "*|*" ubuntu "*) printf 'debian\n'; exit 0 ;;
   esac
   case "$ID" in
-    debian|ubuntu|linuxmint|pop|raspbian|kali) exit 0 ;;
+    debian|ubuntu|linuxmint|pop|raspbian|kali) printf 'debian\n'; exit 0 ;;
   esac
 fi
-exit 1
+printf 'other\n'
 '@
 
-    try {
-        Invoke-WslCommand -Distribution $Distribution -Command $script | Out-Null
-        return $true
+    $output = @(Invoke-WslCommand -Distribution $Distribution -Command $script)
+    if ($output.Count -eq 0 -or $output[-1] -notin @('debian', 'other')) {
+        throw "Unexpected OS detection output from WSL distribution '$Distribution'."
     }
-    catch {
-        return $false
-    }
+    return $output[-1] -eq 'debian'
 }
 
 function Invoke-DebianWslUpdates {
@@ -355,8 +360,17 @@ function Invoke-WslUpdates {
     }
 
     $foundDebian = $false
+    $detectionFailed = $false
     foreach ($distribution in $distributions) {
-        if (Test-DebianWslDistribution -Distribution $distribution) {
+        try {
+            $isDebian = Test-DebianWslDistribution -Distribution $distribution
+        }
+        catch {
+            $detectionFailed = $true
+            Add-UpdateFailure -Failures $Failures -Name "WSL OS detection ($distribution)" -ErrorRecord $_
+            continue
+        }
+        if ($isDebian) {
             $foundDebian = $true
             if ($Install) {
                 Invoke-DebianWslUpdates -Distribution $distribution -Failures $Failures
@@ -366,7 +380,7 @@ function Invoke-WslUpdates {
             }
         }
     }
-    if (-not $foundDebian) {
+    if (-not $foundDebian -and -not $detectionFailed) {
         Write-Host 'No Debian-based WSL distributions found.'
     }
 
