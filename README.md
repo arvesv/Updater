@@ -49,11 +49,12 @@ package agreements when installing. It upgrades only packages eligible for
 not included by default. Some applications may not be managed by winget.
 
 For `All` and `Apps` installs, the CLI also updates installed .NET workloads,
-the Aspire CLI, and global npm packages when their respective tools are on
-`PATH`. It skips .NET workloads if no SDK is installed. Workload updates use
-the SDK and NuGet configuration selected from the current directory; npm uses
-the current global prefix and can update packages to new major versions or
-downgrade versions newer than the `latest` tag. These commands may require
+the Aspire CLI, global npm packages, and GitHub CLI extensions when their
+respective tools are on `PATH`. It skips .NET workloads if no SDK is
+installed. Workload updates use the SDK and NuGet configuration selected from
+the current directory; npm uses the current global prefix and can update
+packages to new major versions or downgrade versions newer than the `latest`
+tag. These commands may require
 additional permissions. The `check` action does not preview these updates.
 
 Aspire installed as a .NET global tool in its default location is updated with

@@ -135,6 +135,7 @@ Describe 'Developer-tool updates' {
         Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\dotnet.exe' } } -ParameterFilter { $Name -eq 'dotnet' }
         Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\aspire.exe' } } -ParameterFilter { $Name -eq 'aspire' }
         Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\npm.cmd' } } -ParameterFilter { $Name -eq 'npm.cmd' }
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\gh.exe' } } -ParameterFilter { $Name -eq 'gh' }
         Mock Invoke-ToolCommand {
             if ($Name -eq 'dotnet' -and $Arguments[0] -eq '--list-sdks') {
                 '10.0.100 [C:\dotnet\sdk]'
@@ -142,7 +143,7 @@ Describe 'Developer-tool updates' {
         }
     }
 
-    It 'updates installed workloads, Aspire itself and global npm packages' {
+    It 'updates installed workloads, Aspire itself, global npm packages and GitHub CLI extensions' {
         Invoke-DeveloperToolUpdates
         Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
             $Name -eq 'dotnet' -and ($Arguments -join ' ') -eq 'workload update'
@@ -153,10 +154,13 @@ Describe 'Developer-tool updates' {
         Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
             $Name -eq 'npm.cmd' -and ($Arguments -join ' ') -eq 'update --global'
         }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
+            $Name -eq 'gh' -and ($Arguments -join ' ') -eq 'extension upgrade --all'
+        }
     }
 
     It 'skips commands that are not installed' {
-        Mock Get-Command {} -ParameterFilter { $Name -in @('dotnet', 'aspire', 'npm.cmd') }
+        Mock Get-Command {} -ParameterFilter { $Name -in @('dotnet', 'aspire', 'npm.cmd', 'gh') }
         Invoke-DeveloperToolUpdates
         Should -Invoke Invoke-ToolCommand -Times 0
     }
@@ -194,9 +198,24 @@ Describe 'Developer-tool updates' {
     It 'reports a tool failure and continues with other independent tool updates' {
         Mock Invoke-ToolCommand {
             if ($Arguments[0] -eq '--list-sdks') { '10.0.100 [C:\dotnet\sdk]' }
-            else { throw 'dotnet failed with exit code 1.' }
+            elseif ($Name -eq 'dotnet') { throw 'dotnet failed with exit code 1.' }
         }
         { Invoke-DeveloperToolUpdates } | Should -Throw '*dotnet failed with exit code 1*'
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'aspire' }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'npm.cmd' }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'gh' }
+    }
+
+    It 'reports a GitHub CLI extension failure and continues with other independent tool updates' {
+        Mock Invoke-ToolCommand {
+            if ($Name -eq 'dotnet' -and $Arguments[0] -eq '--list-sdks') {
+                '10.0.100 [C:\dotnet\sdk]'
+            }
+            elseif ($Name -eq 'gh') {
+                throw 'gh failed with exit code 1.'
+            }
+        }
+        { Invoke-DeveloperToolUpdates } | Should -Throw '*gh failed with exit code 1*'
         Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'aspire' }
         Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'npm.cmd' }
     }
