@@ -12,7 +12,7 @@ jobs:
     name: PowerShell tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Test with Windows PowerShell 5.1
         shell: powershell
         run: |
