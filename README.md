@@ -46,6 +46,21 @@ package agreements when installing. It upgrades only packages eligible for
 `winget upgrade --all`: pinned packages and packages with unknown versions are
 not included by default. Some applications may not be managed by winget.
 
+For `All` and `Apps` installs, the CLI also updates installed .NET workloads,
+the Aspire CLI, and global npm packages when their respective tools are on
+`PATH`. It skips .NET workloads if no SDK is installed. Workload updates use
+the SDK and NuGet configuration selected from the current directory; npm uses
+the current global prefix and can update packages to new major versions or
+downgrade versions newer than the `latest` tag. These commands may require
+additional permissions. The `check` action does not preview these updates.
+
+Aspire installed as a .NET global tool in its default location is updated with
+`dotnet tool update --global Aspire.Cli`. Other installations use
+`aspire update --self`; package-managed installations may print instructions
+instead of updating themselves. Global npm installations are also covered by
+the npm update step. Custom-path or local .NET tool installations may need
+their own package-manager update.
+
 When installing application updates, the CLI also requests an app-management
 update scan intended to trigger Microsoft Store app updates. This is a
 best-effort request, not confirmation that updates were found or installed.

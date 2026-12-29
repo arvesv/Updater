@@ -107,6 +107,86 @@ Describe 'Application updates' {
     }
 }
 
+Describe 'Developer-tool updates' {
+    BeforeEach {
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\dotnet.exe' } } -ParameterFilter { $Name -eq 'dotnet' }
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\aspire.exe' } } -ParameterFilter { $Name -eq 'aspire' }
+        Mock Get-Command { [pscustomobject]@{ Source = 'C:\tools\npm.cmd' } } -ParameterFilter { $Name -eq 'npm.cmd' }
+        Mock Invoke-ToolCommand {
+            if ($Name -eq 'dotnet' -and $Arguments[0] -eq '--list-sdks') {
+                '10.0.100 [C:\dotnet\sdk]'
+            }
+        }
+    }
+
+    It 'updates installed workloads, Aspire itself and global npm packages' {
+        Invoke-DeveloperToolUpdates
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
+            $Name -eq 'dotnet' -and ($Arguments -join ' ') -eq 'workload update'
+        }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
+            $Name -eq 'aspire' -and ($Arguments -join ' ') -eq 'update --self --yes --non-interactive'
+        }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
+            $Name -eq 'npm.cmd' -and ($Arguments -join ' ') -eq 'update --global'
+        }
+    }
+
+    It 'skips commands that are not installed' {
+        Mock Get-Command {} -ParameterFilter { $Name -in @('dotnet', 'aspire', 'npm.cmd') }
+        Invoke-DeveloperToolUpdates
+        Should -Invoke Invoke-ToolCommand -Times 0
+    }
+
+    It 'skips workload updates when dotnet has no SDK' {
+        Mock Invoke-ToolCommand {}
+        Invoke-DeveloperToolUpdates
+        Should -Invoke Invoke-ToolCommand -Times 0 -ParameterFilter {
+            $Name -eq 'dotnet' -and $Arguments[0] -eq 'workload'
+        }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'aspire' }
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter { $Name -eq 'npm.cmd' }
+    }
+
+    It 'updates the default .NET global Aspire tool with dotnet' {
+        Mock Get-Command {
+            [pscustomobject]@{ Source = (Join-Path $env:USERPROFILE '.dotnet\tools\aspire.exe') }
+        } -ParameterFilter { $Name -eq 'aspire' }
+        Invoke-DeveloperToolUpdates
+        Should -Invoke Invoke-ToolCommand -Times 1 -ParameterFilter {
+            $Name -eq 'dotnet' -and ($Arguments -join ' ') -eq 'tool update --global Aspire.Cli'
+        }
+        Should -Invoke Invoke-ToolCommand -Times 0 -ParameterFilter { $Name -eq 'aspire' }
+    }
+
+    It 'reports when the .NET global Aspire tool cannot be updated without an SDK' {
+        Mock Get-Command {
+            [pscustomobject]@{ Source = (Join-Path $env:USERPROFILE '.dotnet\tools\aspire.exe') }
+        } -ParameterFilter { $Name -eq 'aspire' }
+        Mock Invoke-ToolCommand {}
+        { Invoke-DeveloperToolUpdates } | Should -Throw '*requires an installed .NET SDK*'
+        Should -Invoke Invoke-ToolCommand -Times 0 -ParameterFilter { $Name -eq 'npm.cmd' }
+    }
+
+    It 'stops and reports a tool failure' {
+        Mock Invoke-ToolCommand {
+            if ($Arguments[0] -eq '--list-sdks') { '10.0.100 [C:\dotnet\sdk]' }
+            else { throw 'dotnet failed with exit code 1.' }
+        }
+        { Invoke-DeveloperToolUpdates } | Should -Throw '*dotnet failed with exit code 1*'
+        Should -Invoke Invoke-ToolCommand -Times 0 -ParameterFilter { $Name -eq 'aspire' }
+    }
+
+}
+
+Describe 'Developer-tool command failures' {
+    It 'reports nonzero exit codes from native commands' {
+        Mock winget { $global:LASTEXITCODE = 5 }
+        { Invoke-ToolCommand -Name 'winget' -Arguments @('upgrade') } |
+            Should -Throw '*winget failed with exit code 5*'
+    }
+}
+
 Describe 'Microsoft Store update scan' {
     BeforeEach {
         Mock Get-CimInstance {
@@ -149,6 +229,7 @@ Describe 'CLI preflight' {
         Mock Get-Command { [pscustomobject]@{ Name = 'winget' } } -ParameterFilter { $Name -eq 'winget' }
         Mock Invoke-WindowsUpdates {}
         Mock Invoke-AppUpdates {}
+        Mock Invoke-DeveloperToolUpdates {}
         Mock Invoke-StoreUpdateScan {}
         Mock New-Object { [pscustomobject]@{ RebootRequired = $true } } -ParameterFilter {
             $ComObject -eq 'Microsoft.Update.SystemInfo'
@@ -165,6 +246,7 @@ Describe 'CLI preflight' {
         & { $Action = 'install'; $Scope = 'Apps'; Main }
         Should -Invoke Invoke-WindowsUpdates -Times 0
         Should -Invoke Invoke-AppUpdates -Times 1 -ParameterFilter { $Install }
+        Should -Invoke Invoke-DeveloperToolUpdates -Times 1
         Should -Invoke Invoke-StoreUpdateScan -Times 1
         Should -Invoke Test-Administrator -Times 0
     }
@@ -172,12 +254,14 @@ Describe 'CLI preflight' {
     It 'does not request a Store scan when checking' {
         & { $Action = 'check'; $Scope = 'Apps'; Main }
         Should -Invoke Invoke-AppUpdates -Times 1 -ParameterFilter { -not $Install }
+        Should -Invoke Invoke-DeveloperToolUpdates -Times 0
         Should -Invoke Invoke-StoreUpdateScan -Times 0
     }
 
     It 'does not request a Store scan for Windows-only installs' {
         Mock Test-Administrator { $true }
         & { $Action = 'install'; $Scope = 'Windows'; Main }
+        Should -Invoke Invoke-DeveloperToolUpdates -Times 0
         Should -Invoke Invoke-StoreUpdateScan -Times 0
     }
 }

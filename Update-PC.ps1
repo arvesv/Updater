@@ -82,6 +82,63 @@ function Invoke-AppUpdates {
     }
 }
 
+function Invoke-ToolCommand {
+    param(
+        [string]$Name,
+        [string[]]$Arguments
+    )
+
+    & $Name @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Name failed with exit code $LASTEXITCODE."
+    }
+}
+
+function Invoke-DeveloperToolUpdates {
+    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+    $hasSdk = $false
+    if ($dotnet) {
+        $sdks = @(Invoke-ToolCommand -Name 'dotnet' -Arguments @('--list-sdks'))
+        $hasSdk = @($sdks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -gt 0
+        if ($hasSdk) {
+            Write-Host 'Updating installed .NET workloads...'
+            Invoke-ToolCommand -Name 'dotnet' -Arguments @('workload', 'update')
+        }
+        else {
+            Write-Host 'No .NET SDK found; skipping workload updates.'
+        }
+    }
+    else {
+        Write-Host '.NET not found; skipping workload updates.'
+    }
+
+    $aspire = Get-Command aspire -ErrorAction SilentlyContinue
+    if ($aspire) {
+        Write-Host 'Updating the Aspire CLI...'
+        $globalAspire = Join-Path $env:USERPROFILE '.dotnet\tools\aspire.exe'
+        if ($aspire.Source -eq $globalAspire) {
+            if (-not $hasSdk) {
+                throw 'Updating the Aspire .NET global tool requires an installed .NET SDK.'
+            }
+            Invoke-ToolCommand -Name 'dotnet' -Arguments @('tool', 'update', '--global', 'Aspire.Cli')
+        }
+        else {
+            Invoke-ToolCommand -Name 'aspire' -Arguments @('update', '--self', '--yes', '--non-interactive')
+        }
+    }
+    else {
+        Write-Host 'Aspire CLI not found; skipping its update.'
+    }
+
+    if (Get-Command npm.cmd -ErrorAction SilentlyContinue) {
+        Write-Host 'Updating global npm packages...'
+        Invoke-ToolCommand -Name 'npm.cmd' -Arguments @('update', '--global')
+    }
+    else {
+        Write-Host 'npm not found; skipping global npm package updates.'
+    }
+}
+
 function Invoke-StoreUpdateScan {
     Write-Host 'Requesting a Microsoft Store app-management update scan...'
     try {
@@ -121,10 +178,12 @@ function Main {
     if ($Scope -ne 'Windows') {
         Invoke-AppUpdates -Install ($Action -eq 'install')
         if ($Action -eq 'install') {
+            Invoke-DeveloperToolUpdates
             Invoke-StoreUpdateScan
         }
         else {
             Write-Host 'Microsoft Store app updates are not included in this preview.'
+            Write-Host 'Developer-tool updates are not included in this preview.'
         }
     }
 
