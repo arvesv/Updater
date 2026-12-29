@@ -221,6 +221,17 @@ function Invoke-DeveloperToolUpdates {
         Write-Host 'npm not found; skipping global npm package updates.'
     }
 
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if ($gh) {
+        Write-Host 'Updating GitHub CLI extensions...'
+        Invoke-UpdateStep -Name 'GitHub CLI extension update' -Failures $Failures -Step {
+            Invoke-ToolCommand -Name 'gh' -Arguments @('extension', 'upgrade', '--all')
+        }
+    }
+    else {
+        Write-Host 'GitHub CLI not found; skipping extension updates.'
+    }
+
     if ($ownsFailures -and $Failures.Count -gt 0) {
         throw "Developer-tool updates failed: $($Failures -join '; ')"
     }
